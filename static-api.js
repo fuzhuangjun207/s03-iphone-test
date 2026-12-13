@@ -452,28 +452,99 @@
     if (cur) out.push(cur);
     return out;
   }
-  async function fetchJsonTimeout(url, ms) {
+  // S03 round13: 翻译任务总截止(默认30s)覆盖双引擎/自动重试/全部分段;
+  // 单次HTTP仍15s。任务取消(新输入取代/清空)与总超时都经AbortController真正取消在途请求。
+  var translateTaskSeq = 0, activeMainTask = null;
+  window.__translateDiag = window.__translateDiag || [];
+  function diagPush(d) { try { window.__translateDiag.push(d); if (window.__translateDiag.length > 200) window.__translateDiag.splice(0, window.__translateDiag.length - 200); } catch (e) {} }
+  function makeTranslateTask(opts) {
+    opts = opts || {};
     var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = ctl ? setTimeout(function () { ctl.abort(); }, ms || 15000) : null;
+    var task = { id: ++translateTaskSeq, startedAt: Date.now(),
+      deadlineMs: opts.deadlineMs > 0 ? opts.deadlineMs : 30000,
+      ctl: ctl, cancelReason: null, segIndex: 0, segTotal: 0 };
+    task.deadlineAt = task.startedAt + task.deadlineMs;
+    task.remaining = function () { return task.deadlineAt - Date.now(); };
+    task.cancel = function (reason) {
+      if (task.cancelReason) return;
+      task.cancelReason = reason || "cancelled";
+      diagPush({ taskId: task.id, engine: "-", event: "cancel", reason: task.cancelReason, atMs: Date.now() - task.startedAt });
+      if (ctl) { try { ctl.abort(); } catch (e) {} }
+    };
+    task.timer = setTimeout(function () { task.cancel("total-timeout"); }, task.deadlineMs);
+    task.finish = function () { clearTimeout(task.timer); if (activeMainTask === task) activeMainTask = null; };
+    if (opts.supersedeKey === "main") {
+      if (activeMainTask && activeMainTask !== task) activeMainTask.cancel("superseded-by-new-input");
+      activeMainTask = task;
+    }
+    return task;
+  }
+  function totalTimeoutError(task) {
+    var e = new Error("翻译总超时:整个任务超过" + Math.round(task.deadlineMs / 1000) + "秒已取消(第" +
+      Math.max(1, task.segIndex) + "/" + Math.max(1, task.segTotal) + "段),请点重试");
+    e.name = "TranslateTotalTimeout"; e.code = "TOTAL_TIMEOUT"; e.taskId = task.id; return e;
+  }
+  function cancelledError(task) {
+    var e = new Error("翻译任务已取消:" + (task.cancelReason || "cancelled"));
+    e.name = "TranslateCancelled"; e.code = "CANCELLED"; e.taskId = task.id; return e;
+  }
+  function checkTask(task) {
+    if (!task) return;
+    if (task.cancelReason === "total-timeout" || task.remaining() <= 0) throw totalTimeoutError(task);
+    if (task.cancelReason) throw cancelledError(task);
+  }
+  window.__cancelMainTranslate = function (reason) { if (activeMainTask) activeMainTask.cancel(reason || "cancelled-by-user"); };
+  // 清空主输入框(placeholder含113种语言)立即取消在途主翻译任务
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (t && t.tagName === "TEXTAREA" && !String(t.value || "").trim() &&
+        String(t.placeholder || "").indexOf("113") >= 0) window.__cancelMainTranslate("input-cleared");
+  }, true);
+  async function fetchJsonTimeout(url, ms, task, engineName) {
+    checkTask(task);
+    var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var singleMs = ms || 15000;
+    var waitMs = task ? Math.min(singleMs, Math.max(1, task.remaining())) : singleMs;
+    var timedOutSingle = false, onTaskAbort = null;
+    var timer = ctl ? setTimeout(function () { timedOutSingle = true; ctl.abort(); }, waitMs) : null;
+    if (task && task.ctl && ctl) {
+      onTaskAbort = function () { try { ctl.abort(); } catch (e) {} };
+      if (task.ctl.signal.aborted) onTaskAbort();
+      else task.ctl.signal.addEventListener("abort", onTaskAbort, { once: true });
+    }
+    var t0 = Date.now();
     try {
       var r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
       if (!r.ok) { var e = new Error("http " + r.status); e.status = r.status; throw e; }
-      return await r.json(); // 畸形JSON在此抛错,绝不进入成功状态
-    } finally { if (timer) clearTimeout(timer); }
+      var j = await r.json(); // 畸形JSON在此抛错,绝不进入成功状态
+      checkTask(task); // 晚返回的旧结果不得进入成功状态
+      diagPush({ taskId: task ? task.id : 0, engine: engineName || "-", event: "ok", startMs: task ? t0 - task.startedAt : 0, endMs: task ? Date.now() - task.startedAt : Date.now() - t0, status: r.status });
+      return j;
+    } catch (e) {
+      var out = e;
+      if (task && (task.cancelReason === "total-timeout" || task.remaining() <= 0)) out = totalTimeoutError(task);
+      else if (task && task.cancelReason) out = cancelledError(task);
+      else if (timedOutSingle || (e && e.name === "AbortError")) { out = new Error("single request timeout " + singleMs + "ms"); out.name = "SingleRequestTimeout"; out.code = "SINGLE_TIMEOUT"; }
+      diagPush({ taskId: task ? task.id : 0, engine: engineName || "-", event: "fail", startMs: task ? t0 - task.startedAt : 0, endMs: task ? Date.now() - task.startedAt : Date.now() - t0, error: out.name + ":" + out.message, cancelReason: task ? task.cancelReason : null });
+      throw out;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (task && task.ctl && onTaskAbort) { try { task.ctl.signal.removeEventListener("abort", onTaskAbort); } catch (e) {} }
+    }
   }
-  async function viaMyMemory(text, from, to) {
+  async function viaMyMemory(text, from, to, task) {
     var url = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(text) +
       "&langpair=" + encodeURIComponent(mmLang(from) + "|" + mmLang(to));
-    var j = await fetchJsonTimeout(url);
+    var j = await fetchJsonTimeout(url, 15000, task, "MyMemory");
     var t = j && j.responseData && j.responseData.translatedText;
     if (typeof t !== "string" || !t.trim() || /MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/.test(t)) throw new Error("mymemory invalid response");
     return t;
   }
-  async function viaGoogle(text, from, to) {
+  async function viaGoogle(text, from, to, task) {
     var url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" +
       encodeURIComponent(mmLang(from)) + "&tl=" + encodeURIComponent(mmLang(to)) +
       "&dt=t&q=" + encodeURIComponent(text);
-    var j = await fetchJsonTimeout(url);
+    var j = await fetchJsonTimeout(url, 15000, task, "Google");
     if (!Array.isArray(j) || !Array.isArray(j[0]) || !j[0].length) throw new Error("google invalid response");
     var t = j[0].map(function (s) {
       if (!Array.isArray(s) || typeof s[0] !== "string") throw new Error("google invalid segment");
@@ -482,7 +553,7 @@
     if (!t.trim()) throw new Error("google empty");
     return t;
   }
-  async function translateText(text, from, to) {
+  async function translateTextInner(text, from, to, task) {
     if (to === "zh-TW" || to === "cht") to = "zh";
     if (!from || from === "auto") from = detectLang(text); // 源语言识别结果传给所有引擎,不默认英语
     if (!to || to === "auto") to = from === "zh" ? "en" : "zh";
@@ -497,25 +568,25 @@
     var paras = String(text).split(/\n{2,}/), outParas = [], used = {}, segCount = 0;
     var B1 = window.__batch1 || null;
     var totalSegs = paras.reduce(function (n, p) { return n + chunks(p, 450).filter(function (x) { return x.trim(); }).length; }, 0);
-    var doneSegs = 0;
+    var doneSegs = 0; task.segTotal = totalSegs;
     for (var pi = 0; pi < paras.length; pi++) {
       var parts = chunks(paras[pi], 450), out = [];
       for (var i = 0; i < parts.length; i++) {
         if (!parts[i].trim()) { out.push(parts[i]); continue; }
-        segCount++; var done = null, lastErr = null;
+        segCount++; task.segIndex = segCount; checkTask(task); var done = null, lastErr = null;
         if (B1) done = B1.segGet(parts[i], from, to); // E1 成功段落盘复用,不重复提交
         if (done !== null) { used["本机段缓存"] = 1; }
         for (var attempt = 0; attempt < 2 && done === null; attempt++) { // 失败自动重试一次
           for (var ei = 0; ei < engines.length; ei++) {
             try {
               var prot = B1 ? B1.protectTerms(parts[i], from, to) : { text: parts[i], hits: [] }; // A3 译前约束
-              var raw = await engines[ei][1](prot.text, from, to);
+              checkTask(task); var raw = await engines[ei][1](prot.text, from, to, task);
               done = B1 ? B1.restoreTerms(raw, prot.hits, parts[i]).text : raw; // A3 译后检查
               used[engines[ei][0]] = 1; break;
             }
-            catch (e) { lastErr = e; }
+            catch (e) { if (e && (e.code === "TOTAL_TIMEOUT" || e.code === "CANCELLED")) throw e; lastErr = e; }
           }
-          if (done === null && attempt === 0) await new Promise(function (r) { setTimeout(r, 600); });
+          if (done === null && attempt === 0) { await new Promise(function (r) { setTimeout(r, Math.min(600, Math.max(0, task.remaining()))); }); checkTask(task); }
         }
         if (done === null) {
           if (B1) B1.taskSave({ text: String(text), from: from, to: to, doneSegs: doneSegs, totalSegs: totalSegs, failedAt: new Date().toISOString() }); // E1 保留任务
@@ -531,7 +602,15 @@
     window.dispatchEvent(new CustomEvent("__engine",{detail:{engine:Object.keys(used).join("+")||"机器翻译",from:from,to:to,segments:segCount}}));
     return to === "zh" || to === "yue" ? toSimplified(joined) : joined;
   }
+  async function translateText(text, from, to, opts) {
+    opts = opts || {};
+    var task = opts.task || makeTranslateTask(opts);
+    var ownTask = !opts.task;
+    try { checkTask(task); return await translateTextInner(text, from, to, task); }
+    finally { if (ownTask) task.finish(); }
+  }
   window.__translateText = translateText;
+  window.__makeTranslateTask = makeTranslateTask;
   function resolveLangs(text, from, to) {
     var f = !from || from === "auto" ? detectLang(text) : from;
     var t = !to || to === "auto" ? (f === "zh" ? "en" : "zh") : (to === "zh-TW" || to === "cht" ? "zh" : to);
@@ -860,14 +939,17 @@
         return { translation: w.broadcast, sentences: [], fromLang: detectLang(a.text), toLang: w.lang };
       }
       var lr = resolveLangs(a.text, a.from, a.to), from = lr[0], to = lr[1];
-      var translation = await translateText(a.text, from, to);
-      var sentences = [];
-      if (a.sentenceBySentence) {
-        var parts = a.text.split(/(?<=[。！？.!?…；;])\s*/).filter(Boolean);
-        for (var i = 0; i < parts.length; i++)
-          sentences.push({ source: parts[i], translation: await translateText(parts[i], from, to) });
-      }
-      return { translation: translation, sentences: sentences, fromLang: from, toLang: to };
+      var task = makeTranslateTask({ supersedeKey: "main" }); // 新提交取消旧主任务;重试=全新任务
+      try {
+        var translation = await translateText(a.text, from, to, { task: task });
+        var sentences = [];
+        if (a.sentenceBySentence) {
+          var parts = a.text.split(/(?<=[。！？.!?…；;])\s*/).filter(Boolean);
+          for (var i = 0; i < parts.length; i++)
+            sentences.push({ source: parts[i], translation: await translateText(parts[i], from, to, { task: task }) });
+        }
+        return { translation: translation, sentences: sentences, fromLang: from, toLang: to };
+      } finally { task.finish(); }
     },
     enhance: async function () { throw new Error("静态版暂不支持 AI 润色/纠错（需服务端 AI），翻译功能可正常使用。"); },
     lookupWord: async function (a) {

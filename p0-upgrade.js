@@ -54,7 +54,7 @@ function openPanel(){
   ["数据管理","导出本机数据或清空(二次确认)在下方。"],
   ["隐私说明","翻译文本会发送给免费翻译接口(Google/MyMemory)处理；AI功能发送给免费LLM通道或你自带Key的服务商；账号/历史/生词只存本机浏览器，不上传服务器，换设备不同步；清除浏览器数据即删除本机数据；第三方服务的数据无法代为删除。"],
   ["网络设置","接口状态检测在下方；翻译失败自动重试并保留原文。"],
-  ["关于软件","AI 全场景智能翻译，作者：MR FU，协助开发：小言，© 2026 MR FU 版权所有，版本 "+((window.__BUILD__&&window.__BUILD__.version)||"v85")+"。署名页在「☰更多→ℹ️关于作者」。异常日志只记录错误事件不记录私人文本，可查看/导出。"]];
+  ["关于软件","AI 全场景智能翻译，作者：MR FU，协助开发：小言，© 2026 MR FU 版权所有，版本 "+((window.__BUILD__&&window.__BUILD__.version)||"v86")+"。署名页在「☰更多→ℹ️关于作者」。异常日志只记录错误事件不记录私人文本，可查看/导出。"]];
  var h='<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">⚙️ 设置中心</h2><button id="p0close" style="background:var(--ui-surface-2);color:var(--ui-text);border:0;border-radius:999px;padding:10px 18px;font-size:15px">关闭</button></div>';
  cats.forEach(function(c){h+='<div style="background:var(--ui-surface);border:1px solid var(--ui-border);border-radius:16px;padding:14px;margin-top:12px"><div style="font-weight:700;font-size:16px">'+c[0]+'</div><div style="color:var(--ui-muted);font-size:13px;margin-top:6px;line-height:1.6">'+c[1]+'</div><div class="p0ctl" data-cat="'+c[0]+'"></div></div>'});
  panel.innerHTML=h;document.body.appendChild(panel);

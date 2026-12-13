@@ -480,8 +480,9 @@
     return task;
   }
   function totalTimeoutError(task) {
-    var e = new Error("翻译总超时:整个任务超过" + Math.round(task.deadlineMs / 1000) + "秒已取消(第" +
-      Math.max(1, task.segIndex) + "/" + Math.max(1, task.segTotal) + "段),请点重试");
+    var phase = task.sentenceTotal ? "逐句第" + Math.max(1, task.sentenceIndex) + "/" + task.sentenceTotal + "句"
+      : "第" + Math.max(1, task.segIndex) + "/" + Math.max(1, task.segTotal) + "段";
+    var e = new Error("翻译总超时:整个任务超过" + Math.round(task.deadlineMs / 1000) + "秒已取消(" + phase + "),请点重试");
     e.name = "TranslateTotalTimeout"; e.code = "TOTAL_TIMEOUT"; e.taskId = task.id; return e;
   }
   function cancelledError(task) {
@@ -490,7 +491,7 @@
   }
   function checkTask(task) {
     if (!task) return;
-    if (task.cancelReason === "total-timeout" || task.remaining() <= 0) throw totalTimeoutError(task);
+    if (task.cancelReason === "total-timeout" || task.remaining() <= 0) { task.cancel("total-timeout"); throw totalTimeoutError(task); }
     if (task.cancelReason) throw cancelledError(task);
   }
   window.__cancelMainTranslate = function (reason) { if (activeMainTask) activeMainTask.cancel(reason || "cancelled-by-user"); };
@@ -504,6 +505,7 @@
     checkTask(task);
     var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
     var singleMs = ms || 15000;
+    if (task && task.singleCapMs > 0) singleMs = Math.min(singleMs, task.singleCapMs); // 天气任务单次上限8s
     var waitMs = task ? Math.min(singleMs, Math.max(1, task.remaining())) : singleMs;
     var timedOutSingle = false, onTaskAbort = null;
     var timer = ctl ? setTimeout(function () { timedOutSingle = true; ctl.abort(); }, waitMs) : null;
@@ -522,7 +524,7 @@
       return j;
     } catch (e) {
       var out = e;
-      if (task && (task.cancelReason === "total-timeout" || task.remaining() <= 0)) out = totalTimeoutError(task);
+      if (task && (task.cancelReason === "total-timeout" || task.remaining() <= 0)) { task.cancel("total-timeout"); out = totalTimeoutError(task); }
       else if (task && task.cancelReason) out = cancelledError(task);
       else if (timedOutSingle || (e && e.name === "AbortError")) { out = new Error("single request timeout " + singleMs + "ms"); out.name = "SingleRequestTimeout"; out.code = "SINGLE_TIMEOUT"; }
       diagPush({ taskId: task ? task.id : 0, engine: engineName || "-", event: "fail", startMs: task ? t0 - task.startedAt : 0, endMs: task ? Date.now() - task.startedAt : Date.now() - t0, error: out.name + ":" + out.message, cancelReason: task ? task.cancelReason : null });
@@ -810,54 +812,152 @@
   }
   function saveLastCity(loc) { try { localStorage.setItem("weather-last-city", JSON.stringify({ lat: loc.lat, lon: loc.lon, name: loc.name })); } catch (e) {} }
   function loadLastCity() { try { var j = JSON.parse(localStorage.getItem("weather-last-city") || "null"); return j && j.lat ? j : null; } catch (e) { return null; } }
-  async function reverseGeocode(lat, lon) {
+  // S03 weather timeout: 单次HTTP<=8s,整个天气任务总截止30s,覆盖定位/地理编码/天气/播报翻译;
+  // 总超时/取消/新查询取代都经AbortController真正取消在途fetch,不用Promise.race假装取消。
+  var weatherTaskSeq = 0, activeWeatherTask = null;
+  window.__weatherDiag = window.__weatherDiag || [];
+  function wDiag(d) { try { window.__weatherDiag.push(d); if (window.__weatherDiag.length > 200) window.__weatherDiag.splice(0, window.__weatherDiag.length - 200); } catch (e) {} }
+  function makeWeatherTask(opts) {
+    opts = opts || {};
+    var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var task = { id: ++weatherTaskSeq, startedAt: Date.now(),
+      deadlineMs: opts.deadlineMs > 0 ? opts.deadlineMs : 30000,
+      singleMs: opts.singleMs > 0 ? Math.min(8000, opts.singleMs) : 8000,
+      ctl: ctl, cancelReason: null, segIndex: 0, segTotal: 0, phase: "定位" };
+    task.singleCapMs = task.singleMs;
+    task.deadlineAt = task.startedAt + task.deadlineMs;
+    task.remaining = function () { return task.deadlineAt - Date.now(); };
+    task.cancel = function (reason) {
+      if (task.cancelReason) return;
+      task.cancelReason = reason || "cancelled-by-user";
+      wDiag({ taskId: task.id, engine: "-", event: "cancel", reason: task.cancelReason, phase: task.phase, atMs: Date.now() - task.startedAt });
+      if (ctl) { try { ctl.abort(); } catch (e) {} }
+    };
+    task.timer = setTimeout(function () { task.cancel("total-timeout"); }, task.deadlineMs);
+    task.finish = function () { clearTimeout(task.timer); if (activeWeatherTask === task) activeWeatherTask = null; };
+    if (activeWeatherTask && activeWeatherTask !== task) activeWeatherTask.cancel("superseded-by-new-weather-query");
+    activeWeatherTask = task;
+    wDiag({ taskId: task.id, engine: "-", event: "start", deadlineMs: task.deadlineMs, singleMs: task.singleMs, atMs: 0 });
+    return task;
+  }
+  function weatherTotalTimeoutError(task) {
+    var e = new Error("天气查询总超时:整个任务超过" + task.deadlineMs + "毫秒已取消(" + task.phase + "),请重试");
+    e.name = "WeatherTotalTimeout"; e.code = "WEATHER_TOTAL_TIMEOUT"; e.taskId = task.id; return e;
+  }
+  function weatherCancelledError(task) {
+    var e = new Error("天气查询已取消:" + (task.cancelReason || "cancelled-by-user"));
+    e.name = "WeatherCancelled"; e.code = "WEATHER_CANCELLED"; e.taskId = task.id; return e;
+  }
+  function checkWeatherTask(task) {
+    if (!task) return;
+    if (task.cancelReason === "total-timeout" || task.remaining() <= 0) { task.cancel("total-timeout"); throw weatherTotalTimeoutError(task); }
+    if (task.cancelReason) throw weatherCancelledError(task);
+  }
+  window.__cancelWeather = function (reason) { if (activeWeatherTask) activeWeatherTask.cancel(reason || "cancelled-by-user"); };
+  async function weatherFetchJson(url, task, engineName) {
+    checkWeatherTask(task);
+    var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var waitMs = Math.min(task.singleMs, Math.max(1, task.remaining()));
+    var timedOutSingle = false, onTaskAbort = null;
+    var timer = ctl ? setTimeout(function () { timedOutSingle = true; ctl.abort(); }, waitMs) : null;
+    if (task.ctl && ctl) {
+      onTaskAbort = function () { try { ctl.abort(); } catch (e) {} };
+      if (task.ctl.signal.aborted) onTaskAbort();
+      else task.ctl.signal.addEventListener("abort", onTaskAbort, { once: true });
+    }
+    var t0 = Date.now();
     try {
-      var r = await fetch("https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=" + lat + "&longitude=" + lon + "&localityLanguage=zh");
+      var r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+      if (!r.ok) { var he = new Error(engineName + " http " + r.status); he.status = r.status; throw he; }
       var j = await r.json();
+      checkWeatherTask(task);
+      wDiag({ taskId: task.id, engine: engineName, event: "ok", startMs: t0 - task.startedAt, endMs: Date.now() - task.startedAt, status: r.status });
+      return j;
+    } catch (e) {
+      var out = e;
+      if (task.cancelReason === "total-timeout" || task.remaining() <= 0) { task.cancel("total-timeout"); out = weatherTotalTimeoutError(task); }
+      else if (task.cancelReason) out = weatherCancelledError(task);
+      else if (timedOutSingle || (e && e.name === "AbortError")) {
+        out = new Error("天气请求超时:" + engineName + "超过" + task.singleMs + "毫秒未返回,请检查网络后重试");
+        out.name = "WeatherSingleTimeout"; out.code = "WEATHER_SINGLE_TIMEOUT"; out.taskId = task.id;
+      }
+      wDiag({ taskId: task.id, engine: engineName, event: "fail", startMs: t0 - task.startedAt, endMs: Date.now() - task.startedAt, error: out.name + ":" + out.message, cancelReason: task.cancelReason });
+      throw out;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (task.ctl && onTaskAbort) { try { task.ctl.signal.removeEventListener("abort", onTaskAbort); } catch (e) {} }
+    }
+  }
+  async function reverseGeocode(lat, lon, task) {
+    task.phase = "反向地理编码";
+    try {
+      var j = await weatherFetchJson("https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=" + lat + "&longitude=" + lon + "&localityLanguage=zh", task, "reverseGeocode");
       var name = j.locality || j.city || "";
       name = name.replace(/義/g, "义").replace(/烏/g, "乌");
       if (name) return name + (j.principalSubdivision ? "·" + j.principalSubdivision.replace(/省$/, "") : "");
-    } catch (e) {}
+    } catch (e) {
+      if (e && (e.code === "WEATHER_TOTAL_TIMEOUT" || e.code === "WEATHER_CANCELLED")) throw e;
+    }
     return "你所在位置";
   }
-  async function ipLocate() {
+  async function ipLocate(task) {
+    task.phase = "网络定位";
     try {
-      var r = await fetch("https://ipwho.is/");
-      var j = await r.json();
+      var j = await weatherFetchJson("https://ipwho.is/", task, "ipwho.is");
       if (j && j.success && j.latitude) return { lat: j.latitude, lon: j.longitude, name: (j.city || "你所在城市") + (j.region ? "·" + j.region : ""), viaIp: true };
-    } catch (e) {}
+    } catch (e) { if (e && (e.code === "WEATHER_TOTAL_TIMEOUT" || e.code === "WEATHER_CANCELLED")) throw e; }
+    checkWeatherTask(task);
     try {
-      var r2 = await fetch("https://ipapi.co/json/");
-      var j2 = await r2.json();
+      var j2 = await weatherFetchJson("https://ipapi.co/json/", task, "ipapi.co");
       if (j2 && j2.latitude) return { lat: j2.latitude, lon: j2.longitude, name: (j2.city || "你所在城市") + (j2.region ? "·" + j2.region : ""), viaIp: true };
-    } catch (e) {}
+    } catch (e) { if (e && (e.code === "WEATHER_TOTAL_TIMEOUT" || e.code === "WEATHER_CANCELLED")) throw e; }
     return null;
   }
-  function getPosition() {
-    return new Promise(function (resolve) {
+  function getPosition(task) {
+    return new Promise(function (resolve, reject) {
       if (!navigator.geolocation) return resolve(null);
       var done = false;
-      var timer = setTimeout(function () { if (!done) { done = true; resolve(null); } }, 8000);
+      var waitMs = Math.min(8000, Math.max(1, task.remaining()));
+      var timer = setTimeout(function () { if (!done) { done = true; resolve(null); } }, waitMs);
+      var onAbort = function () { if (!done) { done = true; clearTimeout(timer); resolve(null); } };
+      if (task.ctl) {
+        if (task.ctl.signal.aborted) return onAbort();
+        task.ctl.signal.addEventListener("abort", onAbort, { once: true });
+      }
       navigator.geolocation.getCurrentPosition(
-        async function (p) { if (!done) { done = true; clearTimeout(timer); var name = await reverseGeocode(p.coords.latitude, p.coords.longitude); resolve({ lat: p.coords.latitude, lon: p.coords.longitude, name: name }); } },
+        async function (p) {
+          if (done) return;
+          done = true; clearTimeout(timer);
+          try {
+            checkWeatherTask(task);
+            var name = await reverseGeocode(p.coords.latitude, p.coords.longitude, task);
+            checkWeatherTask(task);
+            resolve({ lat: p.coords.latitude, lon: p.coords.longitude, name: name });
+          } catch (e) { reject(e); }
+        },
         function () { if (!done) { done = true; clearTimeout(timer); resolve(null); } },
-        { timeout: 7000, maximumAge: 600000 });
+        { timeout: Math.min(7000, waitMs), maximumAge: 600000 });
     });
   }
-  async function geocodeCity(name) {
-    var r = await fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name=" + encodeURIComponent(name));
-    var j = await r.json();
+  async function geocodeCity(name, task) {
+    task.phase = "城市地理编码";
+    var j = await weatherFetchJson("https://geocoding-api.open-meteo.com/v1/search?count=1&language=zh&name=" + encodeURIComponent(name), task, "geocodeCity");
     var g = j && j.results && j.results[0];
     if (!g) throw new Error("没找到城市「" + name + "」，请换个城市名再试。");
     return { lat: g.latitude, lon: g.longitude, name: g.name + (g.admin1 && g.admin1 !== g.name ? "·" + g.admin1 : "") };
   }
-  async function fetchWeather(loc) {
+  async function fetchWeather(loc, task) {
+    task.phase = "天气数据";
     var url = "https://api.open-meteo.com/v1/forecast?latitude=" + loc.lat + "&longitude=" + loc.lon +
       "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
       "&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=1";
-    var r = await fetch(url);
-    if (!r.ok) throw new Error("天气服务暂时不可用，请稍后再试。");
-    var j = await r.json(), c = j.current || {}, d = j.daily || {};
+    var j;
+    try { j = await weatherFetchJson(url, task, "fetchWeather"); }
+    catch (e) {
+      if (e && (e.code === "WEATHER_TOTAL_TIMEOUT" || e.code === "WEATHER_CANCELLED" || e.code === "WEATHER_SINGLE_TIMEOUT")) throw e;
+      throw new Error("天气服务暂时不可用，请稍后再试。(" + (e && e.message || e) + ")");
+    }
+    var c = j.current || {}, d = j.daily || {};
     var code = c.weather_code;
     return { name: loc.name, lat: loc.lat, lon: loc.lon, temp: Math.round(c.temperature_2m),
       feels: Math.round(c.apparent_temperature), humidity: c.relative_humidity_2m,
@@ -866,24 +966,47 @@
       high: Math.round((d.temperature_2m_max || [])[0]), low: Math.round((d.temperature_2m_min || [])[0]),
       time: c.time || "" };
   }
-  async function weatherBroadcast(text, fallbackLang) {
-    var city = extractCity(text || "");
-    var loc = city ? await geocodeCity(city) : await getPosition();
-    var fallbackNote = "";
-    if (!loc) { loc = await ipLocate(); if (loc) fallbackNote = "（未获得精确定位，已按网络位置估算；允许定位可更准确）"; }
-    if (!loc) { loc = loadLastCity(); if (loc) fallbackNote = "（未获得定位，播报上次城市" + loc.name + "；允许定位或说出城市名可更新）"; }
-    if (!loc) { loc = { lat: 29.31506, lon: 120.07676, name: "义乌·浙江" }; fallbackNote = "（未获得定位，先播报义乌；请允许定位，或说出城市名可查别处）"; }
-    saveLastCity(loc);
-    var w = await fetchWeather(loc);
-    var lang = weatherTargetLang(text || "", fallbackLang);
-    var reminder = /雨|雪|雷/.test(w.descZh) ? "出门请带好雨具，注意路面湿滑。" : w.low <= 5 ? "气温偏低，出门注意添衣保暖。" : w.high >= 32 ? "天气炎热，注意防暑补水。" : w.wind >= 25 ? "风力较大，出行注意安全。" : "天气总体平稳，适合出行。";
-    var zhText = "现在播报" + w.name + "天气。" + w.name + "今天" + w.descZh + "，最高气温" + w.high + "度，最低气温" + w.low + "度。现在气温" + w.temp + "度，体感" + w.feels + "度，湿度百分之" + w.humidity + "，风速每小时" + w.wind + "公里。" + reminder + fallbackNote;
-    var enText = "Here is the weather forecast for " + w.name + ". " + w.name + " is " + w.descEn + " today, with a high of " + w.high + " degrees and a low of " + w.low + ". It is currently " + w.temp + " degrees, feeling like " + w.feels + ", with humidity at " + w.humidity + " percent and wind at " + w.wind + " kilometers per hour.";
-    var broadcast = lang === "zh" ? zhText : lang === "en" ? enText : await translateText(zhText, "zh", lang);
-    w.broadcast = broadcast; w.lang = lang; w.zhText = zhText;
-    window.__lastWeather = w;
-    showWeatherCard(w);
-    return w;
+  async function weatherBroadcast(text, fallbackLang, opts) {
+    var task = makeWeatherTask(opts);
+    try {
+      var city = extractCity(text || "");
+      task.phase = city ? "城市地理编码" : "定位";
+      var loc = city ? await geocodeCity(city, task) : await getPosition(task);
+      checkWeatherTask(task);
+      var fallbackNote = "";
+      if (!loc) { loc = await ipLocate(task); if (loc) fallbackNote = "（未获得精确定位，已按网络位置估算；允许定位可更准确）"; }
+      checkWeatherTask(task);
+      if (!loc) { loc = loadLastCity(); if (loc) fallbackNote = "（未获得定位，播报上次城市" + loc.name + "；允许定位或说出城市名可更新）"; }
+      if (!loc) throw new Error("天气查询失败:未获得定位且网络定位不可用,请允许定位或说出城市名后重试。");
+      var w = await fetchWeather(loc, task);
+      checkWeatherTask(task);
+      saveLastCity(loc);
+      var lang = weatherTargetLang(text || "", fallbackLang);
+      var reminder = /雨|雪|雷/.test(w.descZh) ? "出门请带好雨具，注意路面湿滑。" : w.low <= 5 ? "气温偏低，出门注意添衣保暖。" : w.high >= 32 ? "天气炎热，注意防暑补水。" : w.wind >= 25 ? "风力较大，出行注意安全。" : "天气总体平稳，适合出行。";
+      var zhText = "现在播报" + w.name + "天气。" + w.name + "今天" + w.descZh + "，最高气温" + w.high + "度，最低气温" + w.low + "度。现在气温" + w.temp + "度，体感" + w.feels + "度，湿度百分之" + w.humidity + "，风速每小时" + w.wind + "公里。" + reminder + fallbackNote;
+      var enText = "Here is the weather forecast for " + w.name + ". " + w.name + " is " + w.descEn + " today, with a high of " + w.high + " degrees and a low of " + w.low + ". It is currently " + w.temp + " degrees, feeling like " + w.feels + ", with humidity at " + w.humidity + " percent and wind at " + w.wind + " kilometers per hour.";
+      var broadcast;
+      if (lang === "zh") broadcast = zhText;
+      else if (lang === "en") broadcast = enText;
+      else {
+        task.phase = "播报翻译";
+        try { broadcast = await translateText(zhText, "zh", lang, { task: task }); }
+        catch (e) {
+          if (task.cancelReason === "total-timeout" || task.remaining() <= 0) { task.cancel("total-timeout"); throw weatherTotalTimeoutError(task); }
+          if (task.cancelReason) throw weatherCancelledError(task);
+          throw new Error("天气播报翻译失败,请检查网络后重试。(" + (e && e.message || e) + ")");
+        }
+      }
+      checkWeatherTask(task);
+      w.broadcast = broadcast; w.lang = lang; w.zhText = zhText; w.taskId = task.id;
+      window.__lastWeather = w;
+      showWeatherCard(w);
+      wDiag({ taskId: task.id, engine: "-", event: "ok", phase: task.phase, endMs: Date.now() - task.startedAt });
+      return w;
+    } catch (e) {
+      wDiag({ taskId: task.id, engine: "-", event: "fail", phase: task.phase, endMs: Date.now() - task.startedAt, error: (e && e.name) + ":" + (e && e.message), cancelReason: task.cancelReason });
+      throw e;
+    } finally { task.finish(); }
   }
   function showWeatherCard(w) {
     var card = document.getElementById("weather-card");
@@ -908,7 +1031,7 @@
     speakBtn.onclick = function () { if (window.TTSManager) { window.TTSManager.initFromGesture(); window.TTSManager.speak(w.broadcast, w.lang); } };
     var closeBtn = document.createElement("button"); closeBtn.textContent = "关闭";
     closeBtn.style.cssText = "background:transparent;color:var(--ui-muted);border:1px solid var(--ui-border);border-radius:999px;padding:8px 18px;font-size:15px";
-    closeBtn.onclick = function () { card.remove(); };
+    closeBtn.onclick = function () { window.__cancelWeather("weather-card-closed"); card.remove(); };
     row.appendChild(speakBtn); row.appendChild(closeBtn);
     card.appendChild(title); card.appendChild(detail); card.appendChild(text); card.appendChild(row);
     card.style.display = "block";
@@ -930,7 +1053,7 @@
   }
   if (document.body) addWeatherButton();
   else document.addEventListener("DOMContentLoaded", addWeatherButton);
-  window.WeatherReport = { query: weatherBroadcast, isIntent: isWeatherIntent };
+  window.WeatherReport = { query: weatherBroadcast, isIntent: isWeatherIntent, cancel: function (r) { window.__cancelWeather(r); } };
 
   var actions = {
     translate: async function (a) {
@@ -945,8 +1068,11 @@
         var sentences = [];
         if (a.sentenceBySentence) {
           var parts = a.text.split(/(?<=[。！？.!?…；;])\s*/).filter(Boolean);
-          for (var i = 0; i < parts.length; i++)
+          task.sentenceTotal = parts.length;
+          for (var i = 0; i < parts.length; i++) {
+            task.sentenceIndex = i + 1;
             sentences.push({ source: parts[i], translation: await translateText(parts[i], from, to, { task: task }) });
+          }
         }
         return { translation: translation, sentences: sentences, fromLang: from, toLang: to };
       } finally { task.finish(); }

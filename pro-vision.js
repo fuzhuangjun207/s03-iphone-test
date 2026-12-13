@@ -294,7 +294,7 @@
     open: false, tab: 'image',
     ocrLang: saved.ocrLang || 'eng',
     targetLang: saved.targetLang || 'zh-CN',
-    image: { url: null, name: '', natW: 0, natH: 0, blocks: [], showOverlay: true, busy: false },
+    image: { url: null, name: '', natW: 0, natH: 0, blocks: [], showOverlay: true, busy: false, gen: 0 },
     camera: { stream: null, timer: null, busy: false, auto: true, intervalSec: 3, blocks: [], frameW: 0, frameH: 0, gen: 0, pendingManual: false, fails: 0 },
     subs: [], subSelected: -1, playingAll: false,
     subStyle: Object.assign(
@@ -567,6 +567,7 @@
     state.image.url = URL.createObjectURL(file);
     state.image.name = file.name || 'image';
     state.image.blocks = [];
+    state.image.gen++; /* 换图作废进行中的识别 */
     var img = $('#pv-img');
     img.onload = function () {
       state.image.natW = img.naturalWidth;
@@ -613,6 +614,7 @@
   function runImageOcr() {
     if (!state.image.url || state.image.busy) return;
     state.image.busy = true;
+    var gen = ++state.image.gen;
     var btn = $('#pv-img-ocr');
     btn.disabled = true;
     setProgress('image', 0.02);
@@ -621,8 +623,7 @@
       setProgress('image', p * 0.7);
       setStatus('image', 'OCR ' + status + ' ' + Math.round(p * 100) + '%');
     }).then(function (blocks) {
-      if (gen !== state.camera.gen) return null; /* 已停止/切页，丢弃结果 */
-      state.camera.fails = 0;
+      if (gen !== state.image.gen) return null; /* 已换图，丢弃结果 */
       if (!blocks.length) {
         setStatus('image', '未识别到文字。可尝试：换原文语言、提高图片清晰度，或裁剪放大文字区域。', true);
         setProgress('image', null);
@@ -635,7 +636,7 @@
         setStatus('image', '翻译中 ' + done + ' / ' + total);
       });
     }).then(function (blocks) {
-      if (!blocks || gen !== state.camera.gen) return;
+      if (!blocks || gen !== state.image.gen) return;
       state.image.showOverlay = true;
       $('#pv-img-toggle').textContent = '隐藏译文';
       $('#pv-img-overlay').style.display = 'block';

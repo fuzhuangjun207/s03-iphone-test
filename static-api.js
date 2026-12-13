@@ -452,22 +452,34 @@
     if (cur) out.push(cur);
     return out;
   }
+  async function fetchJsonTimeout(url, ms) {
+    var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, ms || 15000) : null;
+    try {
+      var r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+      if (!r.ok) { var e = new Error("http " + r.status); e.status = r.status; throw e; }
+      return await r.json(); // 畸形JSON在此抛错,绝不进入成功状态
+    } finally { if (timer) clearTimeout(timer); }
+  }
   async function viaMyMemory(text, from, to) {
     var url = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(text) +
       "&langpair=" + encodeURIComponent(mmLang(from) + "|" + mmLang(to));
-    var r = await fetch(url); var j = await r.json();
+    var j = await fetchJsonTimeout(url);
     var t = j && j.responseData && j.responseData.translatedText;
-    if (!t || /MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/.test(t)) throw new Error("mymemory unavailable");
+    if (typeof t !== "string" || !t.trim() || /MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/.test(t)) throw new Error("mymemory invalid response");
     return t;
   }
   async function viaGoogle(text, from, to) {
     var url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" +
       encodeURIComponent(mmLang(from)) + "&tl=" + encodeURIComponent(mmLang(to)) +
       "&dt=t&q=" + encodeURIComponent(text);
-    var r = await fetch(url); if (!r.ok) throw new Error("google unavailable");
-    var j = await r.json();
-    var t = (j[0] || []).map(function (s) { return s[0] || ""; }).join("");
-    if (!t) throw new Error("google empty");
+    var j = await fetchJsonTimeout(url);
+    if (!Array.isArray(j) || !Array.isArray(j[0]) || !j[0].length) throw new Error("google invalid response");
+    var t = j[0].map(function (s) {
+      if (!Array.isArray(s) || typeof s[0] !== "string") throw new Error("google invalid segment");
+      return s[0];
+    }).join("");
+    if (!t.trim()) throw new Error("google empty");
     return t;
   }
   async function translateText(text, from, to) {

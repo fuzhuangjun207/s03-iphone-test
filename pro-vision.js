@@ -567,7 +567,7 @@
     state.image.url = URL.createObjectURL(file);
     state.image.name = file.name || 'image';
     state.image.blocks = [];
-    state.image.gen++; /* 换图作废进行中的识别 */
+    state.image.gen++; state.image.busy=false; /* 换图作废进行中的识别,允许新图立即识别 */
     var img = $('#pv-img');
     img.onload = function () {
       state.image.natW = img.naturalWidth;
@@ -649,11 +649,11 @@
         (failed ? '，其中 ' + failed + ' 块翻译失败已保留原文（红底），可手动编辑。' : '。点击图上译文可修改。'));
       setProgress('image', null);
     }).catch(function (e) {
+      if (gen !== state.image.gen) return; /* 旧图失败不覆盖新图状态 */
       setProgress('image', null);
       setStatus('image', '识别失败：' + (e && e.message ? e.message : e) + '。请检查网络后重试。', true);
     }).then(function () {
-      state.image.busy = false;
-      btn.disabled = false;
+      if (gen === state.image.gen) { state.image.busy = false; btn.disabled = false; }
     });
   }
   /* Canvas 合成导出：原图 + 译文块（白底覆盖原文，自动换行/缩字号） */

@@ -6,7 +6,7 @@
 (function () {
   "use strict";
   var AUTHOR = "MR FU";
-  var VERSION = ((document.currentScript && document.currentScript.src.match(/[?&]v=(\d+)/)) || [])[1] || "83"; /* S03 bug6: 与 index.html 的 ?v= 同源,不再写死旧版 */
+  var VERSION = ((document.currentScript && document.currentScript.src.match(/[?&]v=(\d+)/)) || [])[1] || "85"; /* S03 bug6: 与 index.html 的 ?v= 同源,不再写死旧版 */
   var SITE = "https://lumenhub.207282103.workers.dev";
   var REPO = "https://github.com/fuzhuangjun207/ai-translation-full";
   var SIGN_TEXT = "AI 全场景智能翻译 · 作者：MR FU · 协助开发：小言 · © 2026 MR FU 版权所有 · " + SITE;

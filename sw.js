@@ -1,11 +1,11 @@
-// Auto-update SW v84 (S03 bug3): fetch 只拦截同源 GET;跨域(CDN/翻译接口)一律放行,
+// Auto-update SW v85 (S03 bug3): fetch 只拦截同源 GET;跨域(CDN/翻译接口)一律放行,
 // 绝不把离线壳 index.html 回退给 script/css 请求(旧版未限同源,CDN script 网络失败时
 // 返回 HTML 200,浏览器当 JS 执行 -> SyntaxError: Unexpected token '<',且掩盖真实失败)。
 // 同源 code 网络优先+MIME 校验:返回 HTML/非 2xx 时用缓存精确副本,没有就 502 纯文本
 // (触发 onerror 而非 SyntaxError),且不缓存 HTML 毒化脚本 URL。navigate 才回退离线壳。
 // install 预缓存离线壳(allSettled,单文件失败不拖垮安装),activate 只清旧版缓存。
-const CACHE="ai-translation-shell-v84";
-const VERSION="84";
+const CACHE="ai-translation-shell-v85";
+const VERSION="85";
 const SHELL=["./","./index.html","./manifest.webmanifest","./icons/favicon-32.png","./icons/apple-touch-icon.png",
 "./assets/index-ByxmakCm.js","./assets/index-Co7-TMXQ.css","./pro-ui.css","./themes.css",
 "./key-store.js","./ocr-cdn.js","./opencc-t2cn.js","./batch1.js","./batch2.js","./batch3.js","./batch4.js",

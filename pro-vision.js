@@ -228,13 +228,58 @@
       });
     });
   }
+  /* OCR 文本清洗与质量门槛:包装小字常识别出 [本5生根…O 之类乱码,
+     低置信/符号占比高/无实义字符的块直接丢弃,不拿乱码去翻译覆盖。 */
+  function cleanOcrText(text) {
+    text = String(text || '').replace(/\s+/g, ' ').trim();
+    text = text.replace(/^[\[\]|\\\/<>{}()（）【】]+/, '').replace(/[\[\]|\\\/<>{}]+$/, '').trim();
+    /* 中文之间 OCR 常插空格:椒 香 味 -> 椒香味 */
+    text = text.replace(/([\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])/g, '$1');
+    return text;
+  }
+  function ocrQualityOk(text, conf) {
+    var meaningful = (text.match(/[\u4e00-\u9fffA-Za-z0-9]/g) || []).length;
+    if (meaningful < 2) return false;
+    var symbols = text.length - meaningful - (text.match(/\s/g) || []).length;
+    if (symbols / Math.max(1, text.length) > 0.35) return false;
+    if (typeof conf === 'number' && conf < 40) return false;
+    return true;
+  }
+  function cleanBlocks(blocks) {
+    var before = blocks.length;
+    blocks = blocks.filter(function (b) {
+      b.text = cleanOcrText(b.text);
+      return b.text && b.bbox && b.bbox.x1 > b.bbox.x0 && b.bbox.y1 > b.bbox.y0 &&
+        ocrQualityOk(b.text, b.confidence);
+    });
+    /* 重叠/包含的重复块只留置信更高(或更长)的一块,避免同处叠两层译文 */
+    blocks.sort(function (a, b) {
+      return ((b.confidence || 0) - (a.confidence || 0)) || (b.text.length - a.text.length);
+    });
+    var kept = [];
+    blocks.forEach(function (b) {
+      var dup = kept.some(function (k) {
+        var ix = Math.max(0, Math.min(b.bbox.x1, k.bbox.x1) - Math.max(b.bbox.x0, k.bbox.x0));
+        var iy = Math.max(0, Math.min(b.bbox.y1, k.bbox.y1) - Math.max(b.bbox.y0, k.bbox.y0));
+        var inter = ix * iy;
+        var minArea = Math.min((b.bbox.x1 - b.bbox.x0) * (b.bbox.y1 - b.bbox.y0),
+          (k.bbox.x1 - k.bbox.x0) * (k.bbox.y1 - k.bbox.y0));
+        return minArea > 0 && inter / minArea > 0.55;
+      });
+      if (!dup) kept.push(b);
+    });
+    kept.sort(function (a, b) { return (a.bbox.y0 - b.bbox.y0) || (a.bbox.x0 - b.bbox.x0); });
+    kept = kept.slice(0, 40);
+    kept.filtered = before - kept.length;
+    return kept;
+  }
   /* 从 Tesseract 结果提取带 bbox 的行级文本块 */
   function extractBlocks(data) {
-    var blocks = [];
+    var blocks = [], pushFiltered = 0;
     function push(text, bbox, conf) {
-      text = String(text || '').replace(/\s+/g, ' ').trim();
+      text = cleanOcrText(text);
       if (!text || !bbox) return;
-      if (typeof conf === 'number' && conf < 25) return;
+      if (!ocrQualityOk(text, conf)) { pushFiltered++; return; }
       blocks.push({
         id: 'b' + blocks.length + '_' + Date.now().toString(36),
         text: text, translated: '', failed: false,
@@ -273,7 +318,9 @@
         return { id: 'bw' + i, text: b.text.trim(), translated: '', failed: false, bbox: b.bbox, confidence: b.confidence };
       }).filter(function (b) { return b.text; });
     }
-    return blocks;
+    var cleaned = cleanBlocks(blocks);
+    cleaned.filtered = (cleaned.filtered || 0) + pushFiltered;
+    return cleaned;
   }
   function ocrRecognize(source, lang, onProgress) {
     return getWorker(lang, onProgress).then(function (worker) {
@@ -358,8 +405,8 @@
     '.pv-stage img,.pv-stage video{width:100%;display:block}',
     '.pv-stage video{height:100%;object-fit:cover}',
     '.pv-overlay{position:absolute;inset:0;line-height:normal}',
-    '.pv-block{position:absolute;background:var(--ui-surface);color:#0f172a;border-radius:3px;padding:1px 3px;overflow:hidden;word-break:break-word;line-height:1.25;box-shadow:0 1px 4px rgba(0,0,0,.35);outline:none;cursor:text}',
-    '.pv-block:focus{background:var(--ui-warn-bg);z-index:5;overflow:visible;min-height:1.4em}',
+    '.pv-block{position:absolute;box-sizing:border-box;background:var(--ui-surface);color:#0f172a;border-radius:3px;padding:1px 3px;overflow:hidden;word-break:break-word;line-height:1.15;box-shadow:0 1px 4px rgba(0,0,0,.35);outline:none;cursor:text}',
+    '.pv-block:focus{background:var(--ui-warn-bg);z-index:5;overflow:visible;height:auto!important;min-height:1.4em}',
     '.pv-block.pv-failed{background:rgba(254,226,226,.94)}',
     '.pv-pair{display:flex;gap:8px;align-items:flex-start;padding:8px;border:1px solid var(--ui-border);border-radius:9px;margin:6px 0;background:var(--ui-surface)}',
     '.pv-pair .pv-orig{flex:1;font-size:12.5px;color:var(--ui-muted);word-break:break-word;padding-top:6px}',
@@ -526,21 +573,55 @@
   function renderBlocks(overlay, blocks, refW, refH, editable, onEdit) {
     overlay.innerHTML = '';
     if (!refW || !refH) return;
-    blocks.forEach(function (b) {
+    /* 先按阅读顺序排,逐块避让已放置块:译文框高度锁定为原文框高,
+       长译文靠缩字号/截断适配,绝不撑高盖住下一块(真机重叠根因)。 */
+    var sorted = blocks.slice().sort(function (a, b) {
+      return (a.bbox.y0 - b.bbox.y0) || (a.bbox.x0 - b.bbox.x0);
+    });
+    var placed = [];
+    sorted.forEach(function (b) {
       var d = document.createElement('div');
       d.className = 'pv-block' + (b.failed ? ' pv-failed' : '');
-      d.style.left = (b.bbox.x0 / refW * 100) + '%';
-      d.style.top = (b.bbox.y0 / refH * 100) + '%';
-      d.style.width = Math.max(4, (b.bbox.x1 - b.bbox.x0) / refW * 100) + '%';
-      d.style.minHeight = Math.max(2.5, (b.bbox.y1 - b.bbox.y0) / refH * 100) + '%';
-      d.setAttribute('data-hfrac', String((b.bbox.y1 - b.bbox.y0) / refH));
-      d.title = '原文：' + b.text;
-      d.textContent = b.translated || b.text;
+      var left = clamp(b.bbox.x0 / refW * 100, 0, 96);
+      var width = clamp((b.bbox.x1 - b.bbox.x0) / refW * 100, 6, 100 - left);
+      /* 中译英等译文明显变长时向右扩宽(不超图宽),减少换行撑高 */
+      var full = b.translated || b.text;
+      if (full.length > b.text.length * 1.6) width = Math.min(100 - left, width * 1.8);
+      var height = clamp((b.bbox.y1 - b.bbox.y0) / refH * 100, 3.8, 30);
+      var top = clamp(b.bbox.y0 / refH * 100, 0, 100 - height);
+      /* 与已放置块重叠则下移避让(最多下移一个框高,避免离原文太远) */
+      for (var guard = 0; guard < 8; guard++) {
+        var hit = null;
+        for (var i = 0; i < placed.length; i++) {
+          var p = placed[i];
+          if (left < p.left + p.width && left + width > p.left &&
+              top < p.top + p.height && top + height > p.top) { hit = p; break; }
+        }
+        if (!hit) break;
+        var moved = hit.top + hit.height + 0.4;
+        if (moved > top + height || moved + height > 100) break;
+        top = moved;
+      }
+      placed.push({ left: left, top: top, width: width, height: height });
+      d.style.left = left + '%';
+      d.style.top = top + '%';
+      d.style.width = width + '%';
+      d.style.height = height + '%';
+      d.setAttribute('data-hfrac', String(height / 100));
+      d.setAttribute('data-full', full);
+      d.title = '原文：' + b.text + (full.length > 40 ? '\n译文：' + full : '');
+      d.textContent = full;
       if (editable) {
         d.contentEditable = 'true';
         d.spellcheck = false;
+        d.addEventListener('focus', function () {
+          if (d.getAttribute('data-truncated')) d.textContent = d.getAttribute('data-full');
+        });
+        d.addEventListener('blur', function () { fitBlockFonts(overlay); });
         d.addEventListener('input', function () {
           b.translated = d.textContent.trim();
+          d.setAttribute('data-full', b.translated);
+          d.removeAttribute('data-truncated');
           if (onEdit) onEdit(b);
         });
         d.addEventListener('click', function (e) { e.stopPropagation(); });
@@ -551,10 +632,31 @@
   }
   function fitBlockFonts(overlay) {
     var h = overlay.clientHeight;
-    if (!h) return;
+    if (!h || !overlay) return;
     overlay.querySelectorAll('.pv-block').forEach(function (d) {
+      if (document.activeElement === d) return; /* 编辑中不截断 */
+      var full = d.getAttribute('data-full') || d.textContent;
+      d.textContent = full;
+      d.removeAttribute('data-truncated');
       var frac = parseFloat(d.getAttribute('data-hfrac') || '0.04');
-      d.style.fontSize = clamp(h * frac * 0.82, 10, 30) + 'px';
+      var size = clamp(h * frac * 0.82, 9, 30);
+      d.style.fontSize = size + 'px';
+      /* 缩字号直到装进锁定框高,下限 7px */
+      while (size > 9 && d.scrollHeight > d.clientHeight + 4) {
+        size -= 0.5;
+        d.style.fontSize = size + 'px';
+      }
+      if (d.scrollHeight > d.clientHeight + 4) {
+        /* 仍装不下:截断显示+省略号,完整译文在下方列表(可编辑/朗读) */
+        var lo = 0, hi = full.length;
+        while (lo < hi) {
+          var mid = Math.ceil((lo + hi) / 2);
+          d.textContent = full.slice(0, mid) + '…';
+          if (d.scrollHeight <= d.clientHeight + 4) lo = mid; else hi = mid - 1;
+        }
+        d.textContent = full.slice(0, Math.max(1, lo)) + '…';
+        d.setAttribute('data-truncated', '1');
+      }
     });
   }
 
@@ -625,12 +727,13 @@
     }).then(function (blocks) {
       if (gen !== state.image.gen) return null; /* 已换图，丢弃结果 */
       if (!blocks.length) {
-        setStatus('image', '未识别到文字。可尝试：换原文语言、提高图片清晰度，或裁剪放大文字区域。', true);
+        setStatus('image', '未识别到可读文字（低清晰度小字已过滤，避免乱码）。请对准文字近拍、提高清晰度，或换原文语言后重试。', true);
         setProgress('image', null);
         return null;
       }
       state.image.blocks = blocks;
-      setStatus('image', '识别到 ' + blocks.length + ' 处文字，正在逐块翻译…');
+      setStatus('image', '识别到 ' + blocks.length + ' 处文字' +
+        (blocks.filtered ? '（已过滤 ' + blocks.filtered + ' 处低清晰度乱码）' : '') + '，正在逐块翻译…');
       return translateBlocks(blocks, state.targetLang, function (done, total) {
         setProgress('image', 0.7 + 0.3 * done / total);
         setStatus('image', '翻译中 ' + done + ' / ' + total);
@@ -645,7 +748,7 @@
       });
       renderImageList();
       var failed = blocks.filter(function (b) { return b.failed; }).length;
-      setStatus('image', '完成：共 ' + blocks.length + ' 块' +
+      setStatus('image', '完成：共 ' + blocks.length + ' 块' + (blocks.filtered ? '（已过滤 ' + blocks.filtered + ' 处低清晰度乱码，完整译文见下方列表）' : '') +
         (failed ? '，其中 ' + failed + ' 块翻译失败已保留原文（红底），可手动编辑。' : '。点击图上译文可修改。'));
       setProgress('image', null);
     }).catch(function (e) {
